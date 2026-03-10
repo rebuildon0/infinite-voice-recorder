@@ -278,15 +278,19 @@ class AudioRecorder {
 
         // 可視化用 AudioContext（録音には不使用）
         this.audioContext = new (window.AudioContext || window.webkitAudioContext)();
-        // Chrome は getUserMedia 許可後でも suspended になることがある — 明示的に resume
+        // Chrome/iOS は getUserMedia 許可後でも suspended になることがある — 明示的に resume
         if (this.audioContext.state === 'suspended') {
-            await this.audioContext.resume();
+            await this.audioContext.resume().catch(() => {});
         }
-        this.analyser     = this.audioContext.createAnalyser();
-        this.analyser.fftSize                = 2048;  // 高解像度 FFT
-        this.analyser.smoothingTimeConstant  = 0.8;
+        this.analyser    = this.audioContext.createAnalyser();
+        this.analyser.fftSize               = 2048;
+        this.analyser.smoothingTimeConstant = 0.8;
         const src = this.audioContext.createMediaStreamSource(this.stream);
         src.connect(this.analyser);
+
+        // iOS バックグラウンド対策: 極小ノイズを出力することで音声セッションを維持
+        // → iOS は音声出力が続いている間は JS 実行を停止しない
+        this._startKeepAlive();
 
         // MediaRecorder: バックグラウンドでも動作し続ける
         this.mimeType      = AudioRecorder._bestMimeType();
@@ -306,10 +310,35 @@ class AudioRecorder {
     }
 
     stop() {
+        this._stopKeepAlive();
         if (this.mediaRecorder?.state !== 'inactive') this.mediaRecorder?.stop();
         this.stream?.getTracks().forEach(t => t.stop());
         this.audioContext?.close();
         this.isActive = false;
+    }
+
+    /** iOS バックグラウンド録音維持: ~-100dB ノイズを出力して音声セッションをキープ */
+    _startKeepAlive() {
+        if (!this.audioContext || this._keepAliveNode) return;
+        try {
+            const ctx    = this.audioContext;
+            const buf    = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+            const data   = buf.getChannelData(0);
+            for (let i = 0; i < data.length; i++) {
+                data[i] = (Math.random() * 2 - 1) * 1e-5; // ~-100dB 不可聴ノイズ
+            }
+            const src  = ctx.createBufferSource();
+            src.buffer = buf;
+            src.loop   = true;
+            src.connect(ctx.destination);
+            src.start(0);
+            this._keepAliveNode = src;
+        } catch (_) {}
+    }
+
+    _stopKeepAlive() {
+        try { this._keepAliveNode?.stop(); } catch (_) {}
+        this._keepAliveNode = null;
     }
 
     /** 可視化用: analyser は描画ループから直接アクセス可 (this.recorder.analyser) */
@@ -320,9 +349,9 @@ class AudioRecorder {
         return data;
     }
 
-    /** AudioContext を一時停止（バックグラウンド時に電力節約） */
-    suspendVisualizer()  { this.audioContext?.suspend(); }
-    resumeVisualizer()   { this.audioContext?.resume(); }
+    /** バックグラウンド時: iOS では AudioContext を停止すると keep-alive が死ぬため一時停止しない */
+    suspendVisualizer()  { /* intentionally no-op: keep AudioContext alive for iOS background */ }
+    resumeVisualizer()   { this.audioContext?.resume().catch(() => {}); }
 
     static _bestMimeType() {
         const candidates = [
@@ -454,13 +483,18 @@ class App {
         // visibilitychange — バックグラウンド対応
         document.addEventListener('visibilitychange', () => this._onVisibilityChange());
 
-        // ユーザー操作で AudioContext が suspended なら resume（ブラウザポリシー対応）
+        // ユーザー操作で AudioContext が suspended なら resume（iOS/Chromeブラウザポリシー対応）
         const resumeOnInteraction = () => {
-            if (this.recorder?.audioContext?.state === 'suspended') {
-                this.recorder.audioContext.resume();
+            const ctx = this.recorder?.audioContext;
+            if (ctx?.state === 'suspended') {
+                ctx.resume().then(() => {
+                    // resume 成功後に keep-alive を起動（iOS バックグラウンド録音維持）
+                    this.recorder._startKeepAlive();
+                }).catch(() => {});
             }
         };
         document.addEventListener('pointerdown', resumeOnInteraction);
+        document.addEventListener('touchstart',  resumeOnInteraction, { passive: true });
         document.addEventListener('keydown',     resumeOnInteraction);
 
         this._updateSettingsUI();
@@ -842,6 +876,15 @@ class App {
             const secs     = this.ringBuffer.getCurrentDurationSeconds();
             const statusEl = document.getElementById('status-text');
             const durEl    = document.getElementById('buffer-duration');
+
+            // AudioContext が suspended のままなら波形を有効化するよう促す
+            if (this.recorder.isActive && this.recorder.audioContext?.state === 'suspended') {
+                statusEl.textContent = '画面をタップして波形を表示';
+                statusEl.classList.remove('active');
+                durEl.textContent = '';
+                return;
+            }
+
             if (secs > 0) {
                 statusEl.textContent = 'バッファリング中';
                 statusEl.classList.add('active');
